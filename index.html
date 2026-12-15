@@ -1507,6 +1507,7 @@ tr:hover td{background:var(--teal-p)}
   </select></div><div class="ff" style="flex:0 0 140px"><label>Data / Vencimento</label><input type="date" id="lDt"></div></div>
   <div class="fr"><div class="ff"><label>Descrição</label><input type="text" id="lDesc"></div></div>
   <div class="fr" id="lPacR"><div class="ff"><label>Paciente</label><select id="lPac"><option value="">Nenhum</option></select></div></div>
+  <div class="fr" id="lProfR"><div class="ff"><label>Profissional</label><select id="lProf"><option value="">— Nenhum —</option></select></div></div>
   <div class="fr"><div class="ff"><label>Categoria</label><select id="lCat">
     <option value="">Selecione...</option>
     <optgroup label="Receitas Odonto"><option>Consulta</option><option>Restauração</option><option>Extração</option><option>Canal</option><option>Prótese</option><option>Implante</option><option>Ortodontia</option><option>Clareamento</option></optgroup>
@@ -7170,6 +7171,10 @@ function salvarPgtoOrc(){
     lanc.valor=(o.taxaOpt||'repassar')==='repassar'?(o.liquidoClinica||o.total||0):(o.total||0);
     lanc.entrada=novoPago;
     if(o.status==='pago')lanc.data=today();
+    // Sincronizar campos que podem estar vazios em lançamentos antigos
+    if(!lanc.paciente&&CPAC?.nome)lanc.paciente=CPAC.nome;
+    if(!lanc.pacId&&CPAC?.id)lanc.pacId=CPAC.id;
+    if(!lanc.prof&&o.prof)lanc.prof=o.prof;
     // Se quitado e clínica assumiu a taxa → marcar despesa de taxa como paga também
     if(o.status==='pago'&&(o.taxaOpt||'repassar')==='assumir'){
       const taxaLanc=lancs.find(l=>(l.taxaRef===id||l.orcId===id)&&l.tipo==='despesa'&&l.categoria==='Taxas de Cartão');
@@ -7182,7 +7187,7 @@ function salvarPgtoOrc(){
     const valorLanc=totalBase; // sempre o bruto; se assumiu taxa, a despesa de taxa deduz separado
     lancs.push({id:uid(),tipo:'receita',data:today(),
       desc:o.desc,paciente:CPAC.nome,pacId:CPAC.id,
-      categoria:'Orçamento',valor:valorLanc,
+      categoria:'Orçamento',valor:valorLanc,prof:o.prof||'',
       status:o.status==='pago'?'pago':'pendente',
       pgto:pgto,parcs:o.parcs||1,orcId:id,
       obs:`Lançamento criado ao registrar pagamento de ${fmt(valor)}`});
@@ -7697,10 +7702,12 @@ function salvarLanc(){
   const editId=$('lEditId')?.value||'';
   const l={id:editId||uid(),tipo:$('lTipo').value,data:$('lDt').value,desc,
     paciente:p?.nome||'',pacId,categoria:$('lCat').value,valor:val,status:$('lSt').value,pgto:$('lPgto').value,
-    centroC:$('lCentro')?.value||'',parcs:parseInt($('lParcs')?.value)||1};
+    prof:$('lProf')?.value||'',centroC:$('lCentro')?.value||'',parcs:parseInt($('lParcs')?.value)||1};
   const arr=getLancs();
   if(editId){
-    const i=arr.findIndex(x=>x.id===editId);if(i>=0)arr[i]=l;else arr.push(l);
+    const i=arr.findIndex(x=>x.id===editId);
+    // Mescla para preservar campos como orcId, taxaRef, pacId vinculados ao orçamento
+    if(i>=0)arr[i]={...arr[i],...l};else arr.push(l);
   } else {
     // Parcelamento: só para despesas sem editId
     const parcs=l.tipo==='despesa'?Math.max(1,parseInt($('lParcs')?.value)||1):1;
@@ -7744,6 +7751,9 @@ function editLanc(id){
   if($('lSt'))$('lSt').value=l.status;
   if($('lPgto'))$('lPgto').value=l.pgto||'Dinheiro';
   if($('lCentro'))$('lCentro').value=l.centroC||'';
+  // Pré-preencher paciente e profissional
+  if($('lPac')&&l.pacId)$('lPac').value=l.pacId;
+  if($('lProf'))$('lProf').value=l.prof||'';
   toggleLP();
   // Store edit id
   let editInp=$('lEditId');
@@ -7819,6 +7829,8 @@ function renderFin(){
   if($('nbPagar'))$('nbPagar').textContent=aPagar.length;
   // populate pac select
   const lp=$('lPac');if(lp){const p=[...getPacs()].sort((a,b)=>a.nome.localeCompare(b.nome,'pt-BR'));lp.innerHTML='<option value="">Nenhum</option>'+p.map(x=>`<option value="${x.id}">${x.nome}</option>`).join('')}
+  // populate prof select in lancamento modal
+  const lpf=$('lProf');if(lpf){const _profs=_getProfOpts();lpf.innerHTML='<option value="">— Nenhum —</option>'+_profs.map(n=>`<option value="${n}">${n}</option>`).join('');}
   // populate centro select in modal
   const centros=getCentros();
   ['lCentro','recCentro'].forEach(sid=>{const sel=$(sid);if(!sel)return;const cur=sel.value;sel.innerHTML='<option value="">Geral</option>'+centros.map(c=>`<option value="${c.id}">${c.nome}</option>`).join('');sel.value=cur;});
@@ -7867,17 +7879,17 @@ function finTable(title,rows,showPac=true,showAcoes=false){
   if(!rows.length)return`<div class="card"><div class="empty"><p>Nenhum registro</p></div></div>`;
   return`<div class="card"><div style="font-weight:700;font-size:13px;margin-bottom:12px;color:var(--teal-d)">${title} (${rows.length})</div>
   <div class="tw"><table><thead><tr><th>Data</th>${showPac?'<th>Paciente</th>':''}<th>Descrição</th><th>Categoria</th><th>Valor</th><th>Status</th><th></th></tr></thead><tbody>
-  ${rows.map(l=>`<tr><td>${fmtD(l.data)}</td>${showPac?`<td>${l.paciente||'-'}</td>`:''}<td style="font-weight:600">${l.desc||'-'}</td>
+  ${rows.map(l=>{const _pNome=l.paciente||(l.pacId?getPacs().find(p=>p.id===l.pacId)?.nome:'')||'-';return`<tr><td>${fmtD(l.data)}</td>${showPac?`<td>${_pNome}</td>`:''}<td style="font-weight:600">${l.desc||'-'}</td>
     <td><span class="badge b-teal" style="font-size:9px">${l.categoria||'-'}</span>${l.taxaRef?'<div style="font-size:9px;color:var(--danger)">taxa</div>':''}</td>
     <td style="font-weight:700;color:${l.tipo==='despesa'?'var(--danger)':'var(--success)'}">${fmt(l.valor)}</td>
     <td><span class="badge ${l.status==='pago'?'b-green':isAtras(l)?'b-red':'b-warn'}">${l.status}</span></td>
     <td style="display:flex;gap:3px;flex-wrap:wrap">
       ${l.status!=='pago'?`<button class="btn btn-s btn-xs" onclick="marcarPago('${l.id}')">✔</button>`:''}
-      ${l.tipo==='receita'&&l.paciente?`<button class="btn btn-o btn-xs" onclick="emitirRecibo('${l.id}')" title="Emitir recibo">🧾</button>`:''}
+      ${l.tipo==='receita'&&(_pNome!=='-')?`<button class="btn btn-o btn-xs" onclick="emitirRecibo('${l.id}')" title="Emitir recibo">🧾</button>`:''}
       <button class="btn btn-o btn-xs" onclick="editLanc('${l.id}')">✏️</button>
       <button class="btn btn-d btn-xs" onclick="delLanc('${l.id}')">🗑</button>
     </td>
-  </tr>`).join('')}</tbody></table></div></div>`;
+  </tr>`;}).join('')}</tbody></table></div></div>`;
 }
 function finTablePagar(rows){
   const total=rows.reduce((s,l)=>s+l.valor,0);
@@ -9230,6 +9242,12 @@ function _criarRetornos(orc,pacId,pacNome){
   return novos.length;
 }
 
+function _reassignProfLanc(lancId,novoProfNome){
+  const arr=getLancs();
+  const l=arr.find(x=>x.id===lancId);if(!l)return;
+  l.prof=novoProfNome||'';
+  saveLancs(arr);renderRel();
+}
 function corrigirRetornosHistoricos(){
   if(!confirm('Varrer todos os lançamentos e atendimentos pagos e dispensar retornos pendentes que já foram realizados?\n\nIsso não exclui nenhum registro — apenas marca como "dispensado" os avisos cujo procedimento já consta no histórico do paciente.'))return;
   const lancs=getLancs().filter(l=>l.tipo==='receita'&&l.status==='pago'&&l.pacId);
@@ -9377,6 +9395,7 @@ function renderRel(){
     l.filter(x=>x.tipo==='receita'&&x.status==='pago'&&(mesFiltro2?(x.data||'').startsWith(mesFiltro2):true)).forEach(x=>{
       // Itens por profissional (modo detalhado com profPorItem)
       const orc=p.flatMap(pac=>pac.orcamentos||[]).find(o=>o.id===x.orcId);
+      const _xPac=x.paciente||(x.pacId?p.find(pt=>pt.id===x.pacId)?.nome:'')||'—';
       if(orc?.profPorItem&&(orc.itens||[]).some(it=>it.prof)){
         // Distribuir valor proporcionalmente por profissional dos itens
         const totalItens=orc.itens.reduce((s,it)=>s+(it.qtd*it.val),0)||1;
@@ -9385,15 +9404,15 @@ function renderRel(){
           if(!porProf[pf])porProf[pf]={total:0,lancs:[],pacientes:new Set()};
           const propVal=x.valor*(it.qtd*it.val)/totalItens;
           porProf[pf].total+=propVal;
-          porProf[pf].pacientes.add(x.paciente||'—');
-          porProf[pf].lancs.push({data:x.data,pac:x.paciente||'—',desc:it.desc,valor:propVal});
+          porProf[pf].pacientes.add(_xPac);
+          porProf[pf].lancs.push({id:x.id,data:x.data,pac:_xPac,desc:it.desc,valor:propVal});
         });
       } else {
         const pf=x.prof||orc?.prof||'Sem profissional';
         if(!porProf[pf])porProf[pf]={total:0,lancs:[],pacientes:new Set()};
         porProf[pf].total+=x.valor;
-        porProf[pf].pacientes.add(x.paciente||'—');
-        porProf[pf].lancs.push({data:x.data,pac:x.paciente||'—',desc:x.desc||x.categoria||'—',valor:x.valor});
+        porProf[pf].pacientes.add(_xPac);
+        porProf[pf].lancs.push({id:x.id,data:x.data,pac:_xPac,desc:x.desc||x.categoria||'—',valor:x.valor});
       }
     });
     const profEntries=Object.entries(porProf).sort((a,b)=>b[1].total-a[1].total);
@@ -9405,11 +9424,17 @@ function renderRel(){
           <span style="font-size:12px;color:var(--muted);margin-left:10px">${d.pacientes.size} paciente(s) · ${d.lancs.length} lançamento(s)</span></div>
           <div style="font-size:18px;font-weight:700;color:var(--teal)">${fmt(d.total)}</div>
         </div>
-        <div class="tw"><table><thead><tr><th>Data</th><th>Paciente</th><th>Descrição</th><th>Valor</th></tr></thead><tbody>
+        <div class="tw"><table><thead><tr><th>Data</th><th>Paciente</th><th>Descrição</th><th>Valor</th>${isMaster()?'<th style="font-size:10px;color:var(--muted)">Mover para</th>':''}</tr></thead><tbody>
         ${d.lancs.sort((a,b)=>(a.data||'').localeCompare(b.data||'')).map(x=>`<tr>
           <td>${fmtD(x.data)}</td><td>${x.pac}</td><td>${x.desc}</td>
-          <td style="color:var(--success);font-weight:700">${fmt(x.valor)}</td></tr>`).join('')}
-        <tr><td colspan="3" style="font-weight:700;text-align:right">Subtotal</td><td style="font-weight:700;color:var(--success)">${fmt(d.total)}</td></tr>
+          <td style="color:var(--success);font-weight:700">${fmt(x.valor)}</td>
+          ${isMaster()&&x.id?`<td><select style="font-size:11px;padding:2px 4px;border:1px solid var(--border);border-radius:4px;background:var(--card);color:var(--text);max-width:160px" onchange="if(this.value!=='__cur__'){_reassignProfLanc('${x.id}',this.value==='__none__'?'':this.value);this.value='__cur__'}">
+            <option value="__cur__">— mover —</option>
+            <option value="__none__">Sem profissional</option>
+            ${_getProfOpts().map(n=>`<option value="${n}">${n}</option>`).join('')}
+          </select></td>`:''}
+        </tr>`).join('')}
+        <tr><td colspan="${isMaster()?'4':'3'}" style="font-weight:700;text-align:right">Subtotal</td><td style="font-weight:700;color:var(--success)">${fmt(d.total)}</td></tr>
         </tbody></table></div>
       </div>`).join('');
     area.innerHTML=`${mesSel2}
