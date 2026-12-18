@@ -2185,8 +2185,8 @@ let _rrT=null;
 function _softRender(){
   if(typeof SESS==='undefined'||!SESS)return;
   clearTimeout(_rrT);
-  const busy=document.querySelector('.mo.on')||['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName);
-  if(busy){_rrT=setTimeout(_softRender,4000);return;}
+  const busy=document.querySelector('.mo.on')||document.activeElement?.tagName==='TEXTAREA';
+  if(busy){_rrT=setTimeout(_softRender,1500);return;}
   try{renderAll();}catch(e){}
 }
 function _afterRemote(){
@@ -2262,7 +2262,7 @@ const ss=(k,v)=>{
 };
 let _pulling=false;
 async function _pull(){
-  _dirty.forEach(c=>_schedule(c));
+  _failed.forEach(c=>{if(c!=='offline')_schedule(c);});
   if(_pulling||!navigator.onLine)return;_pulling=true;
   try{
     const{data,error}=await _sb.from('config').select('chave,updated_at');
@@ -2282,7 +2282,7 @@ async function _pull(){
 let _pullStarted=false;
 function _startPull(){
   if(_pullStarted)return;_pullStarted=true;
-  setInterval(_pull,30000);
+  setInterval(()=>{if(!document.hidden)_pull();},4000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)_pull();});
   window.addEventListener('focus',_pull);
   window.addEventListener('online',_pull);
@@ -2482,7 +2482,7 @@ window.addEventListener('DOMContentLoaded',async()=>{
       .on('postgres_changes',{event:'*',schema:'public',table:'config'},p=>{
         const r=p.new;if(!r?.chave||r.valor===undefined)return;
         if(_applyRemote(r.chave,r.valor,r.updated_at))_afterRemote();
-      }).subscribe();
+      }).subscribe(st=>console.log('[mage] realtime:',st));
   }catch(e){
     console.warn('[mage] Supabase indisponível, usando dados locais:',e.message);
     // Fallback: popular cache a partir do localStorage
