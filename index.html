@@ -2135,8 +2135,159 @@ const _sb=supabase.createClient(_SB_URL,_SB_KEY);
 const _db={};
 const _KEYS=['pacientes','lancamentos','agendamentos','leads','procedimentos','estoqueHF','equipe','recorrentes','centrosCusto','mktInvest','npsRespostas','auditLog','users','finConfig','sysConfig','identidade','clinicaInfo','reciboCount','tarefas','retornos','metas','metaMix','followups','followupConfig'];
 const ls=(k,d=[])=>{const v=_db['c_'+k];return v!==undefined?v:(()=>{try{return JSON.parse(localStorage.getItem('c_'+k))??d}catch{return d}})()};
-const _ssSaveTs={};
-const ss=(k,v)=>{_db['c_'+k]=v;localStorage.setItem('c_'+k,JSON.stringify(v));_ssSaveTs['c_'+k]=Date.now();_sb.from('config').upsert({chave:'c_'+k,valor:v,updated_at:new Date().toISOString()}).then(({error})=>{if(error)console.warn('[sync]',k,error.message)});};
+// ── SINCRONIZAÇÃO: merge por registro (id) + controle de conflito + retentativa ──
+const _base={},_updAt={},_ver={},_chain={},_pend={};
+const _failed=new Set();
+const _dirty=new Set((()=>{try{return JSON.parse(localStorage.getItem('c__dirty')||'[]')}catch{return[]}})());
+const _persistDirty=()=>{try{localStorage.setItem('c__dirty',JSON.stringify([..._dirty]))}catch{}};
+const _parse=s=>{try{return s?JSON.parse(s):undefined}catch{return undefined}};
+const _ts=x=>Date.parse(x)||0;
+const _eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const _isObj=x=>!!x&&typeof x==='object'&&!Array.isArray(x);
+const _idArr=a=>Array.isArray(a)&&a.every(x=>_isObj(x)&&x.id!==undefined&&x.id!==null);
+// Merge 3 vias: B=última versão sincronizada, L=local, S=servidor. Respeita inclusões, edições e exclusões de ambos os lados.
+function _m3(B,L,S){
+  if(_eq(L,S))return L;
+  if(_idArr(L)&&_idArr(S)&&(B==null||_idArr(B))){
+    const bm=new Map((B||[]).map(x=>[x.id,x])),lm=new Map(L.map(x=>[x.id,x]));
+    const out=[],seen=new Set();
+    S.forEach(s=>{
+      seen.add(s.id);const b=bm.get(s.id),l=lm.get(s.id);
+      if(l!==undefined)out.push(_m3(b,l,s));
+      else if(b===undefined||!_eq(b,s))out.push(s);
+    });
+    L.forEach(l=>{
+      if(seen.has(l.id))return;const b=bm.get(l.id);
+      if(b===undefined||!_eq(b,l))out.push(l);
+    });
+    return out;
+  }
+  if(_isObj(L)&&_isObj(S)){
+    const b=_isObj(B)?B:{},out={};
+    new Set([...Object.keys(L),...Object.keys(S)]).forEach(k=>{
+      const inL=k in L,inS=k in S,inB=k in b;
+      if(inL&&inS)out[k]=_m3(b[k],L[k],S[k]);
+      else if(inL){if(!(inB&&_eq(b[k],L[k])))out[k]=L[k];}
+      else{if(!(inB&&_eq(b[k],S[k])))out[k]=S[k];}
+    });
+    return out;
+  }
+  return _eq(L,B)?S:L;
+}
+function _syncBanner(){
+  let b=document.getElementById('syncBanner');
+  if(!_failed.size){if(b)b.style.display='none';return;}
+  if(!b){b=document.createElement('div');b.id='syncBanner';b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:99999;background:#b91c1c;color:#fff;padding:8px 14px;font-size:13px;font-weight:600;text-align:center';document.body.appendChild(b);}
+  b.textContent='⚠️ Suas últimas alterações ainda NÃO foram enviadas ao servidor (sem conexão?). Não feche nem recarregue a página — tentando de novo automaticamente.';
+  b.style.display='block';
+}
+let _rrT=null;
+function _softRender(){
+  if(typeof SESS==='undefined'||!SESS)return;
+  clearTimeout(_rrT);
+  const busy=document.querySelector('.mo.on')||['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName);
+  if(busy){_rrT=setTimeout(_softRender,4000);return;}
+  try{renderAll();}catch(e){}
+}
+function _afterRemote(){
+  if(typeof CPAC!=='undefined'&&CPAC){const f=(_db['c_pacientes']||[]).find(p=>p.id===CPAC.id);if(f)CPAC=f;}
+  _softRender();
+}
+// Aplica no cache local uma versão vinda do servidor, preservando alterações locais ainda não enviadas
+function _applyRemote(c,S,ts){
+  const sStr=JSON.stringify(S);
+  const dirty=_dirty.has(c);
+  if(ts)_updAt[c]=_ts(ts);
+  if(sStr===_base[c]&&!dirty)return false;
+  const prev=JSON.stringify(_db[c]);
+  let M=S;
+  if(dirty&&_db[c]!==undefined)M=_m3(_parse(_base[c]),_db[c],S);
+  _base[c]=sStr;_db[c]=M;
+  try{localStorage.setItem(c,JSON.stringify(M));}catch{}
+  return JSON.stringify(M)!==prev;
+}
+async function _flush(c){
+  for(let tent=0;tent<6;tent++){
+    const ver=_ver[c],L=_db[c],Ls=JSON.stringify(L);
+    const{data:meta,error:e1}=await _sb.from('config').select('updated_at').eq('chave',c).maybeSingle();
+    if(e1)throw e1;
+    let M=L,raw=meta?meta.updated_at:null;
+    if(meta&&!(_updAt[c]!==undefined&&_ts(raw)===_updAt[c])){
+      const{data:full,error:e2}=await _sb.from('config').select('valor,updated_at').eq('chave',c).maybeSingle();
+      if(e2)throw e2;
+      if(full){M=_m3(_parse(_base[c]),_parse(Ls),full.valor);_base[c]=JSON.stringify(full.valor);raw=full.updated_at;_updAt[c]=_ts(raw);}
+    }
+    const novoTs=new Date().toISOString();
+    const row={valor:M,updated_at:novoTs};
+    if(!meta){
+      const{error}=await _sb.from('config').insert({chave:c,...row});
+      if(error){if(error.code==='23505')continue;throw error;}
+    }else{
+      let u=_sb.from('config').update(row).eq('chave',c);
+      u=raw==null?u.is('updated_at',null):u.eq('updated_at',raw);
+      const{data:ok,error}=await u.select('chave');
+      if(error){const{error:e3}=await _sb.from('config').upsert({chave:c,...row});if(e3)throw e3;}
+      else if(!ok||!ok.length)continue;
+    }
+    const mStr=JSON.stringify(M);
+    _base[c]=mStr;_updAt[c]=_ts(novoTs);
+    if(_ver[c]===ver){
+      if(mStr!==Ls){_db[c]=M;try{localStorage.setItem(c,mStr);}catch{}_afterRemote();}
+      _dirty.delete(c);_persistDirty();try{localStorage.removeItem('b_'+c);}catch{}
+    }else{
+      // houve nova gravação local durante o envio: reaplica por cima do resultado mesclado
+      const merged=_m3(_parse(Ls),_db[c],M);
+      _db[c]=merged;try{localStorage.setItem(c,JSON.stringify(merged));}catch{}
+      _afterRemote();
+    }
+    return;
+  }
+  throw new Error('conflito persistente em '+c);
+}
+function _schedule(c){
+  if(_pend[c])return;_pend[c]=true;
+  _chain[c]=(_chain[c]||Promise.resolve()).then(async()=>{
+    _pend[c]=false;
+    try{await _flush(c);_failed.delete(c);}
+    catch(e){_failed.add(c);console.warn('[sync]',c,e?.message||e);}
+    _syncBanner();
+  });
+}
+const ss=(k,v)=>{
+  const c='c_'+k;
+  if(!_dirty.has(c)){try{localStorage.setItem('b_'+c,_base[c]||'');}catch{}}
+  _db[c]=v;
+  try{localStorage.setItem(c,JSON.stringify(v));}catch(e){console.warn('[sync] localStorage',e.message);}
+  _ver[c]=(_ver[c]||0)+1;_dirty.add(c);_persistDirty();_schedule(c);
+};
+let _pulling=false;
+async function _pull(){
+  _dirty.forEach(c=>_schedule(c));
+  if(_pulling||!navigator.onLine)return;_pulling=true;
+  try{
+    const{data,error}=await _sb.from('config').select('chave,updated_at');
+    if(error||!data)return;
+    if(_failed.delete('offline'))_syncBanner();
+    let mudou=false;
+    for(const r of data){
+      const c=r.chave;
+      if(_updAt[c]!==undefined&&_ts(r.updated_at)===_updAt[c])continue;
+      const{data:f}=await _sb.from('config').select('valor,updated_at').eq('chave',c).maybeSingle();
+      if(f&&_applyRemote(c,f.valor,f.updated_at))mudou=true;
+    }
+    if(mudou)_afterRemote();
+  }catch(e){console.warn('[sync] pull',e.message);}
+  finally{_pulling=false;}
+}
+let _pullStarted=false;
+function _startPull(){
+  if(_pullStarted)return;_pullStarted=true;
+  setInterval(_pull,30000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)_pull();});
+  window.addEventListener('focus',_pull);
+  window.addEventListener('online',_pull);
+  window.addEventListener('beforeunload',e=>{if(_dirty.size){e.preventDefault();e.returnValue='';}});
+}
 const lss=k=>localStorage.getItem('c_'+k)||'';
 const sss=(k,v)=>localStorage.setItem('c_'+k,v);
 const fmt=v=>'R$ '+parseFloat(v||0).toFixed(2).replace('.',',').replace(/\B(?=(\d{3})+(?!\d))/g,'.');
@@ -2304,10 +2455,19 @@ window.addEventListener('DOMContentLoaded',async()=>{
   const authErr=$('authErr');
   if(authErr){authErr.textContent='Conectando ao servidor...';authErr.style.display='block';}
   try{
-    const{data,error}=await _sb.from('config').select('chave,valor');
+    const{data,error}=await _sb.from('config').select('chave,valor,updated_at');
     if(!error&&data&&data.length>0){
-      // Carregar dados do servidor para o cache local
-      data.forEach(r=>{_db[r.chave]=r.valor;localStorage.setItem(r.chave,JSON.stringify(r.valor));});
+      // Carregar dados do servidor para o cache local (mesclando alterações locais que ficaram sem enviar)
+      data.forEach(r=>{
+        const c=r.chave;
+        if(_dirty.has(c)){
+          const raw=localStorage.getItem(c);
+          if(raw){try{_db[c]=JSON.parse(raw);}catch{}}
+          const b=localStorage.getItem('b_'+c);if(b)_base[c]=b;
+        }
+        _applyRemote(c,r.valor,r.updated_at);
+      });
+      _dirty.forEach(c=>_schedule(c));
     } else {
       // Primeira vez neste servidor: migrar dados locais → Supabase
       const rows=_KEYS.map(k=>{const raw=localStorage.getItem('c_'+k);if(!raw)return null;try{return{chave:'c_'+k,valor:JSON.parse(raw),updated_at:new Date().toISOString()};}catch{return null;}}).filter(Boolean);
@@ -2320,24 +2480,16 @@ window.addEventListener('DOMContentLoaded',async()=>{
     // Realtime: atualiza cache quando outro PC fizer uma mudança
     _sb.channel('cfg-sync')
       .on('postgres_changes',{event:'*',schema:'public',table:'config'},p=>{
-        const r=p.new;if(!r?.chave)return;
-        // Ignorar echo do próprio save (evita race condition async)
-        const age=Date.now()-(_ssSaveTs[r.chave]||0);
-        if(age<4000)return;
-        _db[r.chave]=r.valor;
-        localStorage.setItem(r.chave,JSON.stringify(r.valor));
-        // Manter CPAC sincronizado quando outro dispositivo atualiza pacientes
-        if(r.chave==='c_pacientes'&&typeof CPAC!=='undefined'&&CPAC){
-          const fresh=(r.valor||[]).find(p=>p.id===CPAC.id);
-          if(fresh)CPAC=fresh;
-        }
-        if(SESS)try{renderAll();}catch(e){}
+        const r=p.new;if(!r?.chave||r.valor===undefined)return;
+        if(_applyRemote(r.chave,r.valor,r.updated_at))_afterRemote();
       }).subscribe();
   }catch(e){
     console.warn('[mage] Supabase indisponível, usando dados locais:',e.message);
     // Fallback: popular cache a partir do localStorage
     _KEYS.forEach(k=>{try{const v=JSON.parse(localStorage.getItem('c_'+k));if(v!==null)_db['c_'+k]=v;}catch{}});
+    _failed.add('offline');_syncBanner();
   }
+  _startPull();
   if(authErr)authErr.style.display='none';
   const sess=sessionStorage.getItem('mage_session');
   if(sess){const users=ls('users',{});if(users[sess])launchApp(users[sess],sess);}
