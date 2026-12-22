@@ -2131,7 +2131,8 @@ const $=id=>document.getElementById(id);
 // ══ SUPABASE DATA LAYER ══
 const _SB_URL='https://hlgwlfzcucysywrhreau.supabase.co';
 const _SB_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhsZ3dsZnpjdWN5c3l3cmhyZWF1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODExODk1NjIsImV4cCI6MjA5Njc2NTU2Mn0.HGQXsmS6HnalzdActcSaRF-WSwKm7N4c548tn2d65t4';
-const _sb=supabase.createClient(_SB_URL,_SB_KEY);
+// x-app-version: o banco recusa gravações de versões antigas do sistema
+const _sb=supabase.createClient(_SB_URL,_SB_KEY,{global:{headers:{'x-app-version':'3'}}});
 const _db={};
 const _KEYS=['pacientes','lancamentos','agendamentos','leads','procedimentos','estoqueHF','equipe','recorrentes','centrosCusto','mktInvest','npsRespostas','auditLog','users','finConfig','sysConfig','identidade','clinicaInfo','reciboCount','tarefas','retornos','metas','metaMix','followups','followupConfig'];
 const ls=(k,d=[])=>{const v=_db['c_'+k];return v!==undefined?v:(()=>{try{return JSON.parse(localStorage.getItem('c_'+k))??d}catch{return d}})()};
@@ -2208,14 +2209,15 @@ function _applyRemote(c,S,ts){
 }
 async function _flush(c){
   for(let tent=0;tent<6;tent++){
-    const ver=_ver[c],L=_db[c],Ls=JSON.stringify(L);
+    // Ls e B0 são fotografados juntos; _base só muda depois que o servidor confirmar a gravação
+    const ver=_ver[c],L=_db[c],Ls=JSON.stringify(L),B0=_base[c];
     const{data:meta,error:e1}=await _sb.from('config').select('updated_at').eq('chave',c).maybeSingle();
     if(e1)throw e1;
     let M=L,raw=meta?meta.updated_at:null;
     if(meta&&!(_updAt[c]!==undefined&&_ts(raw)===_updAt[c])){
       const{data:full,error:e2}=await _sb.from('config').select('valor,updated_at').eq('chave',c).maybeSingle();
       if(e2)throw e2;
-      if(full){M=_m3(_parse(_base[c]),_parse(Ls),full.valor);_base[c]=JSON.stringify(full.valor);raw=full.updated_at;_updAt[c]=_ts(raw);}
+      if(full){M=_m3(_parse(B0),_parse(Ls),full.valor);raw=full.updated_at;}
     }
     const novoTs=new Date().toISOString();
     const row={valor:M,updated_at:novoTs};
@@ -2226,8 +2228,8 @@ async function _flush(c){
       let u=_sb.from('config').update(row).eq('chave',c);
       u=raw==null?u.is('updated_at',null):u.eq('updated_at',raw);
       const{data:ok,error}=await u.select('chave');
-      if(error){const{error:e3}=await _sb.from('config').upsert({chave:c,...row});if(e3)throw e3;}
-      else if(!ok||!ok.length)continue;
+      if(error)throw error; // nunca sobrescrever sem checar a versão
+      if(!ok||!ok.length)continue;
     }
     const mStr=JSON.stringify(M);
     _base[c]=mStr;_updAt[c]=_ts(novoTs);
@@ -2456,7 +2458,9 @@ window.addEventListener('DOMContentLoaded',async()=>{
   if(authErr){authErr.textContent='Conectando ao servidor...';authErr.style.display='block';}
   try{
     const{data,error}=await _sb.from('config').select('chave,valor,updated_at');
-    if(!error&&data&&data.length>0){
+    // Erro de consulta NÃO significa servidor vazio: cai no modo offline e nunca sobrescreve
+    if(error||!data)throw new Error(error?.message||'sem resposta do servidor');
+    if(data.length>0){
       // Carregar dados do servidor para o cache local (mesclando alterações locais que ficaram sem enviar)
       data.forEach(r=>{
         const c=r.chave;
@@ -2472,7 +2476,7 @@ window.addEventListener('DOMContentLoaded',async()=>{
       // Primeira vez neste servidor: migrar dados locais → Supabase
       const rows=_KEYS.map(k=>{const raw=localStorage.getItem('c_'+k);if(!raw)return null;try{return{chave:'c_'+k,valor:JSON.parse(raw),updated_at:new Date().toISOString()};}catch{return null;}}).filter(Boolean);
       if(rows.length){
-        await _sb.from('config').upsert(rows);
+        await _sb.from('config').upsert(rows,{onConflict:'chave',ignoreDuplicates:true});
         rows.forEach(r=>{_db[r.chave]=r.valor;});
         console.log('[mage] Dados locais migrados para Supabase:',rows.length,'chaves');
       }
